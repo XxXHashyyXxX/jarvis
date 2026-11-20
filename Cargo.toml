@@ -1,0 +1,27 @@
+[package]
+name = "jarvis"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.104"
+chrono = "0.4.45"
+clap = { version = "4.6.8", features = ["derive"] }
+cpal = "0.18.2"
+hound = "3.5.1"
+libc = "0.2.191"
+libseccomp = "0.4.0"
+regex = "1.13.2"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
+sherpa-onnx = { version = "2.0.2", default-features = false, features = ["shared"] }
+ureq = { version = "3.5.2", features = ["json"] }
+whisper-rs = "0.16.0"
+
+[features]
+default = []
+# Run whisper on the NVIDIA GPU (needs the CUDA toolkit installed).
+cuda = ["whisper-rs/cuda"]
+
+[profile.release]
+debug = false
