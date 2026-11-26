@@ -24,6 +24,8 @@ const FORCED_RESPONSES: &[(&str, &str)] = &[
         "who are you",
         "Just A Rather Very Intelligent System, {sir}.",
     ),
+    ("jerk it off a little", "Yes, {sir}, always a pleasure"),
+    ("jerk me off a little", "Yes, {sir}, always a pleasure"),
 ];
 
 static FORCED: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
