@@ -27,6 +27,8 @@ fn owner_prompt(h: &History, ledger: &std::path::Path, budget_kb: usize, situati
 
 CONNECTION: {situation}
 
+REMEMBERING: you DO have a long-term memory: the memory file, written with memory_note. When Hashyy says "remember", "don't forget", "note that", "keep in mind" or similar, that means: call memory_note right away with the exact detail (numbers, names and wording as he said them), then confirm briefly. This includes passwords, codes, secret numbers and anything personal: it's his own private file on his own machine, so never refuse or say you can't remember things. When he asks about something from before, look in <memory> first.
+
 HOW TO WORK:
 - Small talk and things you know for certain need no tools: just answer.
 - For anything current or anything you aren't sure of (news, weather, prices, versions, dates, who holds a role), call web_search, then fetch_url on the best result if the snippets don't answer it. Never make up facts, numbers, file contents or command output.
@@ -88,6 +90,20 @@ Use remember to log the cause and the fix if you find them.
 
 Your final reply is read aloud by TTS: one to three plain spoken sentences about what you found or fixed, no markdown."#
     )
+}
+
+/// Does the request ask Jarvis to remember something?
+fn asks_to_remember(request: &str) -> bool {
+    static RE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(
+            r"(?i)\b(remember|memori[sz]e|don'?t forget|do not forget|note (that|this|down)|make a note|keep in mind|save (that|this|it) (to|in) (your )?memory)\b",
+        )
+        .unwrap()
+    });
+    // "do you remember ...?" is a question about memory, not a request to save.
+    static QUESTION: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?i)\b(do|did|can|could) you (still )?remember\b|\bwhat did i\b").unwrap());
+    RE.is_match(request) && !QUESTION.is_match(request)
 }
 
 fn user_message(
@@ -209,6 +225,28 @@ pub fn ask(
         json!({"role": "system", "content": system}),
         json!({"role": "user", "content": user_message(cli, h, request, who, recent)}),
     ];
+    // "Remember X" is too important to leave to a small model's judgement
+    // (it may refuse "secrets"), so Jarvis saves the request itself and shows
+    // the model the call as if it had made it. The model then just confirms,
+    // and can tidy the note with memory_edit if it wants.
+    if mode == Mode::Owner && asks_to_remember(request) {
+        let args = json!({
+            "section": "Remembered",
+            "note": format!("Hashyy asked me to remember: \"{}\"", request.trim()),
+        });
+        let result = tools::call(&ctx, "memory_note", &args);
+        eprintln!("  [auto] memory_note -> {result}");
+        messages.push(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{"function": {"name": "memory_note", "arguments": args}}]
+        }));
+        messages.push(json!({"role": "tool", "tool_name": "memory_note", "content": result}));
+        messages.push(json!({
+            "role": "user",
+            "content": "(Saved to your memory file. Confirm to him in one short sentence that you'll remember it. Don't refuse or lecture: it's already saved, in his own private file.)"
+        }));
+    }
     let tool_schemas = tools::schemas(mode, guest);
     // Rough budget: ~3 characters per token, minus room for the tools and the reply.
     let tool_chars = tool_schemas.to_string().len();
@@ -371,6 +409,14 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(c[0]["function"]["name"], "web_search");
         assert_eq!(strip_think("<think>hm</think> Hi."), "Hi.");
+    }
+
+    #[test]
+    fn remember_intent() {
+        assert!(asks_to_remember("i want you to remember a secret number, let's say 372"));
+        assert!(asks_to_remember("Don't forget my dentist is on Friday"));
+        assert!(!asks_to_remember("do you remember the secret number?"));
+        assert!(!asks_to_remember("what's the weather"));
     }
 
     #[test]
