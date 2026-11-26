@@ -23,6 +23,8 @@ use regex::Regex;
 use serde_json::{Value, json};
 
 use crate::config::home;
+use crate::desk;
+use crate::reminders;
 use crate::history::History;
 use crate::net;
 use crate::sandbox::Policy;
@@ -148,6 +150,22 @@ pub fn schemas(mode: Mode, guest: bool) -> Value {
             ),
         ]
     };
+    let everyday = || {
+        vec![
+            tool(
+                "weather",
+                "Current weather and a 3-day forecast. Leave place empty for where Hashyy is right now.",
+                json!({"place": {"type": "string", "description": "City name, or empty for the current location"}}),
+                &[],
+            ),
+            tool(
+                "calculate",
+                "Exact calculator: arithmetic, percentages, unit and currency conversion (e.g. \"15% of 240\", \"5 miles to km\", \"100 EUR to PLN\"). Always use it instead of doing math yourself.",
+                json!({"expression": {"type": "string"}}),
+                &["expression"],
+            ),
+        ]
+    };
     let mut tools = Vec::new();
     match mode {
         Mode::Owner => {
@@ -175,6 +193,50 @@ pub fn schemas(mode: Mode, guest: bool) -> Value {
                 &["path", "old", "new"],
             ));
             tools.extend(web_tools());
+            tools.extend(everyday());
+            tools.push(tool(
+                "timer",
+                "Timers and reminders: Jarvis speaks the message when it's due. set needs minutes (a delay) OR at (a clock time like \"17:30\" or \"tomorrow 8:00\"). list shows pending ones, cancel removes one by id.",
+                json!({
+                    "action": {"type": "string", "enum": ["set", "list", "cancel"]},
+                    "minutes": {"type": "number", "description": "Delay in minutes, for set"},
+                    "at": {"type": "string", "description": "Clock time, for set"},
+                    "message": {"type": "string", "description": "What to remind him of (empty for a plain timer)"},
+                    "id": {"type": "integer", "description": "For cancel"}
+                }),
+                &["action"],
+            ));
+            tools.push(tool(
+                "system",
+                "The laptop's state. status: battery, CPU load and temperature, RAM, disk space, GPU, uptime. processes: what's using the most CPU and memory.",
+                json!({"action": {"type": "string", "enum": ["status", "processes"]}}),
+                &["action"],
+            ));
+            tools.push(tool(
+                "open",
+                "Show something on Hashyy's screen and bring it to the front. Fill exactly one field: website for any web page (\"youtube.com\", \"github.com/trending\"), path for a file or folder, app for an installed program (\"spotify\", \"files\", \"terminal\"). To show a site, always use website, never app.",
+                json!({
+                    "website": {"type": "string", "description": "Domain or URL, e.g. youtube.com"},
+                    "path": {"type": "string", "description": "File or folder, e.g. ~/Downloads"},
+                    "app": {"type": "string", "description": "Installed app name"}
+                }),
+                &[],
+            ));
+            tools.push(tool(
+                "media",
+                "Control music/video playback and the volume. value: percent for set_volume, step for volume_up/volume_down (default 10).",
+                json!({
+                    "action": {"type": "string", "enum": ["play", "pause", "toggle", "next", "previous", "stop", "now_playing", "volume", "volume_up", "volume_down", "set_volume", "mute", "unmute"]},
+                    "value": {"type": "number"}
+                }),
+                &["action"],
+            ));
+            tools.push(tool(
+                "get_location",
+                "Find out where Hashyy is right now (city, region, country, coordinates, time zone), from his public IP address. Use it for \"where am I\", and before anything that depends on his location, like local weather or places nearby.",
+                json!({}),
+                &[],
+            ));
             tools.push(tool(
                 "memory_note",
                 "Save a short note to your long-term memory under a section (Hashyy, People, Preferences, Ongoing, Log, or a new one). Log notes get today's date automatically.",
@@ -196,6 +258,7 @@ pub fn schemas(mode: Mode, guest: bool) -> Value {
         }
         Mode::Guest => {
             tools.extend(web_tools());
+            tools.extend(everyday());
             tools.push(tool(
                 "memory_note",
                 "Note a guest interaction worth remembering in your long-term memory (who: guest and gender; what they asked).",
@@ -280,6 +343,11 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> String {
         Some(Value::String(v)) => v.trim().parse().unwrap_or(0),
         _ => 0,
     };
+    let f = |k: &str| match args.get(k) {
+        Some(Value::Number(v)) => v.as_f64(),
+        Some(Value::String(v)) => v.trim().trim_end_matches('%').parse().ok(),
+        _ => None,
+    };
     let offered = schemas(ctx.mode, ctx.guest)
         .as_array()
         .is_some_and(|a| a.iter().any(|t| t["function"]["name"] == name));
@@ -295,6 +363,26 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> String {
         "edit_file" => edit_file(ctx, s("path").trim(), &s("old"), &s("new")),
         "web_search" => web::search(&s("query")),
         "fetch_url" => web::fetch(&s("url"), n("offset")),
+        "get_location" => web::location(),
+        "weather" => web::weather(&s("place")),
+        "calculate" => desk::calculate(&s("expression")),
+        "system" => desk::system(s("action").trim()),
+        "open" => {
+            let (w, p, a, t) = (s("website"), s("path"), s("app"), s("target"));
+            if !w.trim().is_empty() {
+                desk::open(desk::Open::Website(&w))
+            } else if !p.trim().is_empty() {
+                desk::open(desk::Open::Path(&p))
+            } else if !a.trim().is_empty() {
+                desk::open(desk::Open::App(&a))
+            } else if !t.trim().is_empty() {
+                desk::open(desk::Open::Guess(&t))
+            } else {
+                "error: fill one of website, path or app".into()
+            }
+        }
+        "media" => desk::media(s("action").trim(), f("value")),
+        "timer" => timer(h, s("action").trim(), f("minutes"), &s("at"), &s("message"), n("id")),
         "memory_note" => {
             let section = if ctx.mode == Mode::Guest {
                 "Guests".to_string()
@@ -328,6 +416,51 @@ pub fn call(ctx: &Ctx, name: &str, args: &Value) -> String {
         }
         other => format!("error: unknown tool {other}"),
     }
+}
+
+fn timer(h: &History, action: &str, minutes: Option<f64>, at: &str, message: &str, id: usize) -> String {
+    let path = &h.reminders;
+    match action {
+        "set" => match reminders::parse_due(minutes, at, chrono::Local::now()) {
+            Ok(due) => match reminders::add(path, due, message) {
+                Ok(r) => format!(
+                    "Set #{} for {}{}",
+                    r.id,
+                    reminders::describe_due(r.due),
+                    if r.message.is_empty() { String::new() } else { format!(": {}", r.message) }
+                ),
+                Err(e) => format!("error: {e}"),
+            },
+            Err(e) => format!("error: {e}"),
+        },
+        "list" => {
+            let l = reminders::list(path);
+            if l.is_empty() {
+                "No timers or reminders are set.".into()
+            } else {
+                l.iter()
+                    .map(|r| {
+                        format!(
+                            "#{} {}{}",
+                            r.id,
+                            reminders::describe_due(r.due),
+                            if r.message.is_empty() { " (timer)".to_string() } else { format!(": {}", r.message) }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
+        }
+        "cancel" => match reminders::cancel(path, id as u32) {
+            Ok(r) => format!("Cancelled #{} ({})", r.id, if r.message.is_empty() { "timer" } else { &r.message }),
+            Err(e) => format!("error: {e}"),
+        },
+        other => format!("error: unknown timer action {other}; use set, list or cancel"),
+    }
+}
+
+pub(crate) fn expand_path(path: &str) -> PathBuf {
+    expand(path)
 }
 
 fn expand(path: &str) -> PathBuf {
@@ -703,7 +836,7 @@ fn run_fix(name: &str, arg: &str) -> String {
     }
 }
 
-fn run(argv: &[&str], timeout: Duration) -> String {
+pub(crate) fn run(argv: &[&str], timeout: Duration) -> String {
     let child = Command::new(argv[0])
         .args(&argv[1..])
         .stdin(Stdio::null())

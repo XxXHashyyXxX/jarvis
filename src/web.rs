@@ -182,6 +182,222 @@ pub fn fetch(url: &str, offset: usize) -> String {
     out
 }
 
+/// Approximate location from the public IP address, as text for the model.
+pub fn location() -> String {
+    match locate() {
+        Ok((v, _)) => describe_location(&v).unwrap_or_default(),
+        Err(e) => format!("error: couldn't look up the location ({e})"),
+    }
+}
+
+/// The raw reply of the first IP-geolocation service that answers, and its
+/// coordinates. Tries a few free services that need no API key.
+fn locate() -> Result<(serde_json::Value, Option<(f64, f64)>), String> {
+    let sources = [
+        "https://ipinfo.io/json",
+        "https://ipapi.co/json/",
+        "http://ip-api.com/json/",
+    ];
+    let mut errors = Vec::new();
+    for url in sources {
+        let resp = agent().get(url).header("Accept", "application/json").call();
+        let mut resp = match resp {
+            Ok(r) => r,
+            Err(e) => {
+                errors.push(format!("{url}: {e}"));
+                continue;
+            }
+        };
+        let status = resp.status().as_u16();
+        let v: serde_json::Value = match resp.body_mut().read_json() {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("{url}: HTTP {status}, {e}"));
+                continue;
+            }
+        };
+        if describe_location(&v).is_some() {
+            let c = coords(&v);
+            return Ok((v, c));
+        }
+        errors.push(format!("{url}: HTTP {status}, no location in reply"));
+    }
+    Err(errors.join("; "))
+}
+
+fn coords(v: &serde_json::Value) -> Option<(f64, f64)> {
+    if let Some((a, b)) = v.get("loc").and_then(|l| l.as_str()).and_then(|l| l.split_once(',')) {
+        return Some((a.trim().parse().ok()?, b.trim().parse().ok()?));
+    }
+    let lat = v.get("latitude").or_else(|| v.get("lat"))?.as_f64()?;
+    let lon = v.get("longitude").or_else(|| v.get("lon"))?.as_f64()?;
+    Some((lat, lon))
+}
+
+/// Normalise the three services' JSON into one line.
+fn describe_location(v: &serde_json::Value) -> Option<String> {
+    let get = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(|x| x.as_str()).filter(|s| !s.is_empty()))
+            .map(String::from)
+    };
+    let city = get(&["city"])?;
+    let region = get(&["region", "regionName"]);
+    let country = get(&["country_name", "country"]);
+    let mut parts = vec![city];
+    parts.extend(region);
+    parts.extend(country);
+    let mut out = format!("Approximate location (from the public IP address): {}", parts.join(", "));
+    let coords = get(&["loc"]).or_else(|| {
+        let lat = v.get("latitude").or_else(|| v.get("lat"))?.as_f64()?;
+        let lon = v.get("longitude").or_else(|| v.get("lon"))?.as_f64()?;
+        Some(format!("{lat:.4},{lon:.4}"))
+    });
+    if let Some(c) = coords {
+        out += &format!(". Coordinates: {c}");
+    }
+    if let Some(tz) = get(&["timezone"]) {
+        out += &format!(". Time zone: {tz}");
+    }
+    if let Some(isp) = get(&["org", "isp"]) {
+        out += &format!(". Network: {isp}");
+    }
+    out += ". IP geolocation is usually right about the city but can be off by tens of kilometres, and shows the VPN's location when one is on.";
+    Some(out)
+}
+
+/// Current weather and a 3-day forecast from Open-Meteo (no API key).
+/// `place` empty means "here", from the IP address.
+pub fn weather(place: &str) -> String {
+    let place = place.trim();
+    let (label, lat, lon) = if place.is_empty() {
+        match locate() {
+            Ok((v, Some((lat, lon)))) => {
+                let city = v.get("city").and_then(|c| c.as_str()).unwrap_or("your area");
+                (format!("{city} (from your IP address)"), lat, lon)
+            }
+            Ok(_) => return "error: the location lookup gave no coordinates; ask for a place by name".into(),
+            Err(e) => return format!("error: couldn't find your location ({e})"),
+        }
+    } else {
+        match geocode(place) {
+            Ok(x) => x,
+            Err(e) => return format!("error: {e}"),
+        }
+    };
+    let url = format!(
+        "https://api.open-meteo.com/v1/forecast?latitude={lat:.4}&longitude={lon:.4}\
+         &current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m\
+         &daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_probability_max,sunrise,sunset\
+         &timezone=auto&forecast_days=3"
+    );
+    let v = match get_json(&url) {
+        Ok(v) => v,
+        Err(e) => return format!("error: weather service: {e}"),
+    };
+    format_weather(&label, &v).unwrap_or_else(|| "error: the weather service sent an unexpected reply".into())
+}
+
+fn get_json(url: &str) -> Result<serde_json::Value, String> {
+    let mut resp = agent().get(url).call().map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let v: serde_json::Value = resp.body_mut().read_json().map_err(|e| e.to_string())?;
+    if status >= 400 {
+        return Err(format!(
+            "HTTP {status}: {}",
+            v.get("reason").and_then(|r| r.as_str()).unwrap_or("")
+        ));
+    }
+    Ok(v)
+}
+
+fn geocode(place: &str) -> Result<(String, f64, f64), String> {
+    // Open-Meteo's geocoder wants just the name: "Kraków", not "Kraków, Poland".
+    let name = place.split(',').next().unwrap_or(place).trim();
+    let mut url = String::from("https://geocoding-api.open-meteo.com/v1/search?count=1&language=en&name=");
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url += &format!("%{b:02X}");
+        }
+    }
+    let v = get_json(&url)?;
+    let r = v
+        .get("results")
+        .and_then(|r| r.get(0))
+        .ok_or_else(|| format!("no place called \"{name}\" found"))?;
+    let lat = r["latitude"].as_f64().ok_or("bad geocoding reply")?;
+    let lon = r["longitude"].as_f64().ok_or("bad geocoding reply")?;
+    let mut label = r["name"].as_str().unwrap_or(name).to_string();
+    if let Some(c) = r["country"].as_str() {
+        label += &format!(", {c}");
+    }
+    Ok((label, lat, lon))
+}
+
+fn format_weather(label: &str, v: &serde_json::Value) -> Option<String> {
+    let c = v.get("current")?;
+    let f = |x: &serde_json::Value| x.as_f64().unwrap_or(f64::NAN);
+    let mut out = format!(
+        "Weather for {label}. Now: {}, {:.0}°C (feels like {:.0}°C), humidity {:.0}%, wind {:.0} km/h, precipitation {:.1} mm.",
+        weather_text(c["weather_code"].as_i64().unwrap_or(-1)),
+        f(&c["temperature_2m"]),
+        f(&c["apparent_temperature"]),
+        f(&c["relative_humidity_2m"]),
+        f(&c["wind_speed_10m"]),
+        f(&c["precipitation"]),
+    );
+    let d = v.get("daily")?;
+    let days = d["time"].as_array()?;
+    for (i, day) in days.iter().enumerate() {
+        let name = match i {
+            0 => "Today".to_string(),
+            1 => "Tomorrow".to_string(),
+            _ => day.as_str().unwrap_or("").to_string(),
+        };
+        out += &format!(
+            "\n{name}: {}, {:.0} to {:.0}°C, {:.0}% chance of precipitation",
+            weather_text(d["weather_code"][i].as_i64().unwrap_or(-1)),
+            f(&d["temperature_2m_min"][i]),
+            f(&d["temperature_2m_max"][i]),
+            f(&d["precipitation_probability_max"][i]),
+        );
+        if i == 0 {
+            let hm = |x: &serde_json::Value| x.as_str().and_then(|s| s.split('T').nth(1)).unwrap_or("?").to_string();
+            out += &format!(", sunrise {}, sunset {}", hm(&d["sunrise"][i]), hm(&d["sunset"][i]));
+        }
+        out.push('.');
+    }
+    Some(out)
+}
+
+/// WMO weather interpretation codes.
+fn weather_text(code: i64) -> &'static str {
+    match code {
+        0 => "clear sky",
+        1 => "mainly clear",
+        2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "fog",
+        51 | 53 | 55 => "drizzle",
+        56 | 57 => "freezing drizzle",
+        61 => "light rain",
+        63 => "rain",
+        65 => "heavy rain",
+        66 | 67 => "freezing rain",
+        71 => "light snow",
+        73 => "snow",
+        75 => "heavy snow",
+        77 => "snow grains",
+        80..=82 => "rain showers",
+        85 | 86 => "snow showers",
+        95 => "thunderstorm",
+        96 | 99 => "thunderstorm with hail",
+        _ => "unknown conditions",
+    }
+}
+
 pub fn html_to_text(html: &str) -> String {
     static DROP: LazyLock<Vec<Regex>> = LazyLock::new(|| {
         ["script", "style", "noscript", "svg", "head", "nav", "footer", "form"]
@@ -266,6 +482,34 @@ mod tests {
         assert_eq!(r[0].url, "https://example.com/a?b=1");
         assert_eq!(r[0].title, "Example Page");
         assert_eq!(r[0].snippet, "Some & snippet");
+    }
+
+    #[test]
+    fn location_formats() {
+        let ipinfo = serde_json::json!({"city": "Kraków", "region": "Lesser Poland", "country": "PL", "loc": "50.0614,19.9366", "timezone": "Europe/Warsaw", "org": "AS5617 Orange Polska"});
+        let d = describe_location(&ipinfo).unwrap();
+        assert!(d.contains("Kraków, Lesser Poland, PL") && d.contains("50.0614,19.9366"));
+        let ipapi = serde_json::json!({"city": "Kraków", "region": "Lesser Poland", "country_name": "Poland", "country": "PL", "latitude": 50.06, "longitude": 19.94});
+        assert!(describe_location(&ipapi).unwrap().contains("Kraków, Lesser Poland, Poland"));
+        let ipapicom = serde_json::json!({"status": "success", "city": "Kraków", "regionName": "Lesser Poland", "country": "Poland", "lat": 50.06, "lon": 19.94, "isp": "Orange"});
+        assert!(describe_location(&ipapicom).unwrap().contains("Kraków, Lesser Poland, Poland"));
+        assert!(describe_location(&serde_json::json!({"error": "rate limited"})).is_none());
+    }
+
+    #[test]
+    fn weather_format() {
+        let v = serde_json::json!({
+            "current": {"temperature_2m": 3.4, "apparent_temperature": -0.6, "relative_humidity_2m": 81, "precipitation": 0.0, "weather_code": 3, "wind_speed_10m": 12.2},
+            "daily": {"time": ["2026-11-26", "2026-11-27", "2026-11-28"], "weather_code": [3, 61, 71],
+                      "temperature_2m_max": [5.1, 6.0, 1.2], "temperature_2m_min": [-1.0, 2.0, -3.4],
+                      "precipitation_probability_max": [10, 80, 60],
+                      "sunrise": ["2026-11-26T07:13", "x", "x"], "sunset": ["2026-11-26T15:44", "x", "x"]}
+        });
+        let t = format_weather("Kraków", &v).unwrap();
+        assert!(t.contains("overcast, 3°C (feels like -1°C)"), "{t}");
+        assert!(t.contains("Tomorrow: light rain, 2 to 6°C, 80%"), "{t}");
+        assert!(t.contains("sunset 15:44"), "{t}");
+        assert_eq!(coords(&serde_json::json!({"loc": "50.06,19.94"})), Some((50.06, 19.94)));
     }
 
     #[test]

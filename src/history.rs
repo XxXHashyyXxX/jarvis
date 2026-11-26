@@ -45,6 +45,8 @@ pub struct History {
     pub archive: PathBuf,
     pub ollama: PathBuf,
     pub flags: PathBuf,
+    /// Pending timers and reminders (see reminders.rs).
+    pub reminders: PathBuf,
 }
 
 /// A guest request flagged as worth telling Hashyy about.
@@ -63,6 +65,7 @@ impl History {
             archive: dir.join("memory-archive.md"),
             ollama: dir.join("ollama.jsonl"),
             flags: dir.parent().unwrap_or(dir).join("guest_flags.jsonl"),
+            reminders: dir.parent().unwrap_or(dir).join("reminders.json"),
         };
         // Start from the Claude version's memory (copied, so that version
         // keeps working if it's still installed).

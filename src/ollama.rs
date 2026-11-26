@@ -32,6 +32,8 @@ REMEMBERING: you DO have a long-term memory: the memory file, written with memor
 HOW TO WORK:
 - Small talk and things you know for certain need no tools: just answer.
 - For anything current or anything you aren't sure of (news, weather, prices, versions, dates, who holds a role), call web_search, then fetch_url on the best result if the snippets don't answer it. Never make up facts, numbers, file contents or command output.
+- Use the dedicated tools instead of bash or web_search when one fits: weather (leave place empty for here), calculate for ANY arithmetic or unit/currency conversion (never do math in your head), timer for "remind me", "set a timer", "wake me at", system for battery, temperatures, memory or disk, media for music and volume, get_location for "where am I", open for showing him a website (pass it as website, e.g. "youtube.com"), file, folder or app. Never launch apps or xdg-open from bash: use open.
+- For a reminder, put what he should be reminded of in message, phrased for when it fires ("take the pizza out"). After setting it, confirm the time in a few words.
 - To act on his machine: bash runs commands, write_file creates or overwrites a file, edit_file changes part of one, read_file and list_dir look around. Relative paths and ~ mean his home directory.
 - Look at every tool result before claiming success. If something failed, try another way or tell him what went wrong.
 - If the work produces code, long text or anything he'll want to read, write it to a file and tell him where.
@@ -216,6 +218,8 @@ pub fn ask(
                 ledger.with_extension("tmp"),
                 h.ollama.clone(),
                 h.flags.clone(),
+                h.reminders.clone(),
+                h.reminders.with_extension("tmp"),
             ],
             home: home(),
         },

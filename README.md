@@ -4,8 +4,8 @@ An always-listening voice assistant that runs entirely on your own machine. Say 
 
 | Situation | Mode | Tools |
 |---|---|---|
-| you're talking | **owner** | sandboxed `bash`, read/write/edit files, web search, page fetch, memory. Everything your normal user can do (no sudo), but it can only **delete or move files it created itself** |
-| a guest is talking | **guest** | web search and page fetch only, plus an append-only memory note. No access to your files or machine |
+| you're talking | **owner** | sandboxed `bash`, read/write/edit files, web search, page fetch, location, weather, calculator, timers/reminders, system status, media/volume, memory. Everything your normal user can do (no sudo), but it can only **delete or move files it created itself** |
+| a guest is talking | **guest** | web search, page fetch, weather and calculator only, plus an append-only memory note. No access to your files or machine |
 | your connection is down | **network repair** (first) | read-only diagnostics + allowlisted `nmcli`/`rfkill` fixes |
 
 Replies are spoken with [Piper](https://github.com/OHF-Voice/piper1-gpl), a local neural TTS engine, and played back through cpal. After a network repair, Jarvis carries on with the original request: with web access if the fix worked, offline if it didn't.
@@ -14,6 +14,7 @@ Replies are spoken with [Piper](https://github.com/OHF-Voice/piper1-gpl), a loca
 
 ```sh
 sudo pacman -S alsa-lib cmake clang libseccomp ollama
+sudo pacman -S libqalculate playerctl   # calculator (units, currencies) and media control
 yay -S piper-tts            # or: pipx install piper-tts
 systemctl enable --now ollama && ollama pull qwen3.5:4b
 
@@ -93,6 +94,15 @@ Voice options: `--voice <file.onnx>`, `--length-scale` (default 0.85; lower is f
 
 Say "Jarvis, <request>" in one breath, or "Jarvis", wait for "Yes, sir?", then speak. After each reply Jarvis keeps listening for 8 s (`--follow-up-secs`), so you can give follow-up requests without the wake word. If background noise triggers it or it misses you, adjust `--vad-threshold` (default 0.012).
 
+## Everyday tools
+
+- **Timers and reminders**: "remind me in 20 minutes to take the pizza out", "wake me at 7", "what timers do I have?", "cancel the pizza one". Stored in `~/.local/state/jarvis/reminders.json`, so they survive restarts; one that came due while Jarvis was off is announced as missed when it starts. When one fires, Jarvis speaks it and listens for a follow-up without the wake word. Only Jarvis writes the file (the model's shell can't).
+- **Weather**: Open-Meteo, no API key. Your location comes from your IP unless you name a place.
+- **Calculator**: `qalc` (percentages, units, currencies, dates). Without it, plain arithmetic still works.
+- **System status**: battery and time left, CPU load and temperature, RAM, disks, GPU (`nvidia-smi`), uptime, and the top processes.
+- **Opening things**: "open youtube", "open my Downloads folder", "open Spotify". Apps start outside the model's sandbox and as their own systemd unit, so restarting Jarvis doesn't close them. GNOME on Wayland doesn't let a background program raise windows, so Jarvis brings the new window to the front through the [Window Calls](https://extensions.gnome.org/extension/4724/window-calls/) extension. Install and enable it once (Extension Manager, or the website); without it things still open, just behind your current window.
+- **Media**: play/pause/next/previous and "what's playing" through `playerctl`; volume and mute through `wpctl` (PipeWire).
+
 ## Memory
 
 `~/.local/state/jarvis/history/` (or `--history-dir`):
@@ -134,7 +144,9 @@ src/voice_id.rs speaker verification (sherpa-onnx), pitch-based gender guess, --
 src/net.rs      is the internet up, and if not, why
 src/ollama.rs   Ollama /api/chat tool-calling loop, system prompts, context trimming
 src/tools.rs    the model's tools per mode (shell, files, memory, network fixes)
-src/web.rs      web_search (DuckDuckGo) and fetch_url (HTML to plain text)
+src/web.rs      web_search (DuckDuckGo), fetch_url (HTML to text), IP location, weather
+src/desk.rs     system status, calculator, media and volume
+src/reminders.rs timers/reminders storage and time parsing
 src/history.rs  context files + Guard
 src/sandbox.rs  seccomp deletion sandbox + created-files ledger
 src/speech.rs   Piper synthesis + cpal playback + markdown stripping

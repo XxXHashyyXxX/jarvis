@@ -1,8 +1,10 @@
 mod audio;
 mod config;
+mod desk;
 mod forced;
 mod history;
 mod net;
+mod reminders;
 mod ollama;
 mod sandbox;
 mod speech;
@@ -79,8 +81,23 @@ fn main() -> Result<()> {
             "JARVIS text mode: type a request and press Enter (Ctrl-D quits).\n\
              Start a line with @me, @guest, @guest-male or @guest-female to simulate who says \"Jarvis, ...\"."
         );
-        for line in std::io::stdin().lock().lines() {
-            let line = line?;
+        // Read stdin on a thread so due reminders can fire while we wait.
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        loop {
+            j.fire_reminders();
+            let line = match rx.recv_timeout(Duration::from_millis(500)) {
+                Ok(l) => l,
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
             let line = line.trim();
             if line.is_empty() {
                 continue;
@@ -119,6 +136,12 @@ fn main() -> Result<()> {
     let follow_up_window = Duration::from_secs_f32(cli.follow_up_secs);
     let mut awaiting: Option<Instant> = None;
     loop {
+        if j.fire_reminders() {
+            // Give him a moment to answer ("thanks", "snooze it") without the wake word.
+            awaiting = Some(Instant::now() + follow_up_window);
+            mic.drain();
+            seg.reset();
+        }
         let chunk = match mic.rx.recv_timeout(Duration::from_millis(250)) {
             Ok(c) => c,
             Err(RecvTimeoutError::Timeout) => continue,
@@ -223,6 +246,37 @@ impl Jarvis {
             (true, false, None) => self.say("Yes, {sir}?"),
             (true, false, Some(c)) => self.handle(c),
         }
+    }
+
+    /// Speak any timers and reminders that are due. They're always for
+    /// Hashyy. Returns whether anything was said.
+    fn fire_reminders(&mut self) -> bool {
+        let due = reminders::take_due(&self.history.reminders);
+        for r in &due {
+            let late = (chrono::Local::now().fixed_offset() - r.due).num_seconds() > 120;
+            let msg = r.message.trim_end_matches(['.', '!']);
+            let when = r.due.format("%H:%M");
+            let text = match (late, msg.is_empty()) {
+                (false, true) => "Excuse me, sir. Your timer is up.".to_string(),
+                (false, false) => format!("Excuse me, sir. A reminder: {msg}."),
+                (true, true) => format!("Sir, a timer ran out at {when} while I was offline."),
+                (true, false) => {
+                    format!("Sir, I missed a reminder while I was offline. At {when}: {msg}.")
+                }
+            };
+            eprintln!("reminder #{} due {}", r.id, r.due);
+            self.voice.say(&text);
+            self.recent.push_back(Turn {
+                at: Instant::now(),
+                who: Speaker::Me,
+                request: format!("(timer #{} went off)", r.id),
+                reply: text,
+            });
+        }
+        while self.recent.len() > RECENT_TURNS {
+            self.recent.pop_front();
+        }
+        !due.is_empty()
     }
 
     fn report_after_answer(&mut self) {
